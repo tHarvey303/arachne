@@ -147,6 +147,7 @@ Full description: [docs/guide/emulators.md](docs/guide/emulators.md).
 | `inference/diagnostics.py` | `split_rhat`, `ess`, `chain_movement`, `summarise_chains` on `(n_chains, n_samples, n_params)` |
 | `inference/model_comparison.py` | `compare_n_components(make_forward_model, ks, key, ...) -> [ModelComparisonRow]`, `bayes_factor_table` |
 | `inference/posterior_predictive.py` | `model_image_samples`, `component_image_samples`, `residual_summary`, `predictive_bands`, `chi2_reduced(_samples)`, `is_multiresolution`, `n_model_params` |
+| `inference/batched_nss.py` | `run_batched_nss` — `blackjax.nss` over many independent problems on one device: vmapped step, `lax.scan` of `scan_steps` between host checks, per-problem termination, slot refill; jit-safe `nss_log_weights` / `finalise_nss_run` (same weights as `blackjax.ns.utils`). Drives `fit_catalogue.py --sampler nss --nss-batch B` |
 | `inference/batched.py` | `BatchedForwardModel` (vmapped equal-shape cutouts) + `batched_blind_initial_theta`, `batched_find_map`, `batched_multistart_map`, `batched_nuts`, `fit_batch_nss`, `BatchedMAPResult`, `BatchedNUTSResult` |
 | `results/schema.py`, `results/io.py` | `BundleContent` / `ComponentContent` / `TruthContent` (numpy mirror of the HDF5 schema `arachne.results` 1.0), `validate(h5)`; `write_content(path, content, mantissa_bits=, overwrite=)` via `content_to_tree` (also used by `ResultsBundle.from_content`) |
 | `results/writer.py` | `content_from_forward_model` / `write_bundle` — the ONLY JAX module in `results/`: thin (`thin_indices`), evaluate convolved/intrinsic cubes, maps, scalars, nuisances, components on the same draws (`_chunked_map`); adapters `field_maps` / `component_params` / `decode` |
@@ -260,7 +261,9 @@ Variants:
 - **Batched**: `BatchedForwardModel.build(observations, psf_models, spatial_model, emulator,
   ..., fixed_params_per_galaxy={"redshift": z_spec})` for N equal-shape cutouts, then
   `batched_blind_initial_theta` → `batched_multistart_map` → `batched_nuts`. `fit_batch_nss` is
-  a sequential loop (NSS terminates on a per-problem Python `while`, so it cannot be batched).
+  still a sequential loop. NSS *can* be batched (vmapped step, per-problem termination, frozen
+  finished problems, slot refill: `inference/batched_nss.py`, used by `fit_catalogue.py`), but
+  resolved fits have not been moved onto it.
 
 ## Sampler decision rule
 

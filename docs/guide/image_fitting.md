@@ -331,10 +331,11 @@ result.to_hdf5("batch_posterior.h5")
 
 `bfm.forward_model(i)` extracts a single-galaxy `ForwardModel` view for plotting or diagnostics,
 and per-galaxy redshifts go through `fixed_params_per_galaxy` (backed by
-`AdditiveComponentModel.with_fixed_values`), not a tight prior. NSS cannot be batched — its
-termination criterion is a per-problem Python `while` loop — so `fit_batch_nss` loops and each
-galaxy pays its own XLA compile: batch the MAP stage and reserve NSS for the galaxies that
-actually need an evidence.
+`AdditiveComponentModel.with_fixed_values`), not a tight prior. `fit_batch_nss` still loops
+over galaxies and each one pays its own XLA compile: batch the MAP stage and reserve NSS for the
+galaxies that actually need an evidence. (NSS itself can be batched — see
+`arachne.inference.batched_nss`, which the catalogue driver uses — but resolved fits have not
+been moved onto it.)
 
 ## Diagnostics, model comparison and posterior predictive checks
 

@@ -11,9 +11,11 @@ Two samplers are available:
   --sampler nss
       Per-galaxy Nested Slice Sampling (blackjax.nss).
       Gradient-free; handles multimodal posteriors natively; provides logZ.
-      Runs sequentially (one galaxy at a time); ~27x slower per galaxy than
-      the batched NUTS pipeline, but much better R-hat on multimodal SEDs.
-      Outputs physical-space samples directly.
+      GPU-batched: --nss-batch galaxies (default 128) run side by side, each
+      stopping on its own criterion, and a finished galaxy's slot is refilled
+      with the next one (arachne.inference.batched_nss).  On an A100 this is
+      ~1.4 s per galaxy against 12.7 s one at a time.  --nss-batch 0 keeps the
+      old sequential loop.  Outputs physical-space samples directly.
 
 Key features (both samplers)
 -----------------------------
@@ -122,7 +124,9 @@ NSS output HDF5 layout
     /nss_ess            (N,)        effective sample size
     /nss_n_steps        (N,)        NS while-loop iterations
     /nss_n_dead         (N,)        total dead particles accumulated
-    /nss_time           (N,)        wall seconds (excl. XLA compilation)
+    /nss_time           (N,)        wall seconds (excl. XLA compilation); with
+                                    --nss-batch > 0 the time the galaxy spent in
+                                    its slot (a latency: slots share the GPU)
     /nss_rhat           (N, P)      split-R-hat on resampled posterior
     attrs: param_names, band_names, param_bounds_lo, param_bounds_hi,
            prior_spec, emulator_path, run_timestamp, n_galaxies, sampler,
@@ -639,7 +643,10 @@ def build_batch_fns(
         def sample_step(st, k):
             st, info = kern.step(k, st)
             return st, (
-                st.position, info.acceptance_rate, info.is_divergent, info.num_integration_steps
+                st.position,
+                info.acceptance_rate,
+                info.is_divergent,
+                info.num_integration_steps,
             )
 
         _, (samples, ar, div, n_steps) = jax.lax.scan(
@@ -1061,6 +1068,7 @@ def create_output_file_nss(
     num_inner_steps: int,
     num_delete: int,
     termination: float,
+    nss_batch: int = 0,
 ) -> h5py.File:
     """Create and return an open HDF5 file pre-allocated for NSS results."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1092,6 +1100,7 @@ def create_output_file_nss(
     f.attrs["num_delete"] = num_delete
     f.attrs["termination"] = termination
     f.attrs["n_samples_nss"] = n_samples_out
+    f.attrs["nss_batch"] = nss_batch
     return f
 
 
@@ -1523,8 +1532,15 @@ def run_catalogue_nss(
     n_samples_out: int,
     min_frac_err: float,
     seed: int,
+    nss_batch: int = 128,
+    nss_scan_steps: int = 8,
 ) -> None:
-    """Run NSS fitting for each galaxy in the catalogue."""
+    """Run NSS fitting for each galaxy in the catalogue.
+
+    ``nss_batch > 0`` runs that many galaxies side by side on the device with
+    slot refill (:func:`arachne.inference.batched_nss.run_batched_nss`);
+    ``nss_batch = 0`` runs the original one-galaxy-at-a-time loop.
+    """
     if not _NSS_AVAILABLE:
         raise RuntimeError("blackjax.ns not available — cannot run NSS.")
 
@@ -1561,7 +1577,30 @@ def run_catalogue_nss(
         num_inner_steps,
         num_delete,
         termination,
+        nss_batch=nss_batch,
     )
+
+    if nss_batch > 0:
+        _run_catalogue_nss_batched(
+            h5,
+            obs_flux,
+            flux_err,
+            N,
+            log_prior_fn,
+            log_like_fn,
+            sample_prior,
+            num_live=num_live,
+            num_inner_steps=num_inner_steps,
+            num_delete=num_delete,
+            termination=termination,
+            n_samples_out=n_samples_out,
+            seed=seed,
+            nss_batch=nss_batch,
+            nss_scan_steps=nss_scan_steps,
+        )
+        _print_nss_summary(h5, output_path)
+        h5.close()
+        return
 
     # Trigger XLA compilation (or load from cache) on galaxy 0 before the timed loop.
     print("\nWarm-up: compiling or loading XLA binary for NSS ...", flush=True)
@@ -1605,17 +1644,7 @@ def run_catalogue_nss(
             sample_prior=sample_prior,
         )
 
-        # R-hat on physical-space NS samples (treat resampled set as single split chain)
-        rhat_nss = split_rhat(samp_phys[np.newaxis, np.newaxis, :, :], lows=None, highs=None)[0]
-
-        h5["nss_samples"][i] = samp_phys
-        h5["nss_logZ"][i] = logz
-        h5["nss_logZ_err"][i] = logz_err
-        h5["nss_ess"][i] = ess
-        h5["nss_n_steps"][i] = n_steps
-        h5["nss_n_dead"][i] = n_dead
-        h5["nss_time"][i] = nss_t
-        h5["nss_rhat"][i] = rhat_nss
+        rhat_nss = _write_nss_row(h5, i, samp_phys, logz, logz_err, ess, n_steps, n_dead, nss_t)
 
         elapsed_total = time.perf_counter() - t_global
         eta = elapsed_total / (i + 1) * (N - i - 1)
@@ -1627,7 +1656,93 @@ def run_catalogue_nss(
             flush=True,
         )
 
-    total = time.perf_counter() - t_global
+    h5.attrs["nss_wall_total"] = time.perf_counter() - t_global
+    _print_nss_summary(h5, output_path)
+    h5.close()
+
+
+def _write_nss_row(h5, i: int, samp_phys, logz, logz_err, ess, n_steps, n_dead, t) -> np.ndarray:
+    """Store one galaxy's NSS result; returns its split-R-hat."""
+    # R-hat on physical-space NS samples (treat resampled set as single split chain)
+    rhat_nss = split_rhat(samp_phys[np.newaxis, np.newaxis, :, :], lows=None, highs=None)[0]
+    h5["nss_samples"][i] = samp_phys
+    h5["nss_logZ"][i] = logz
+    h5["nss_logZ_err"][i] = logz_err
+    h5["nss_ess"][i] = ess
+    h5["nss_n_steps"][i] = n_steps
+    h5["nss_n_dead"][i] = n_dead
+    h5["nss_time"][i] = t
+    h5["nss_rhat"][i] = rhat_nss
+    return rhat_nss
+
+
+def _run_catalogue_nss_batched(
+    h5,
+    obs_flux,
+    flux_err,
+    N,
+    log_prior_fn,
+    log_like_fn,
+    sample_prior,
+    *,
+    num_live,
+    num_inner_steps,
+    num_delete,
+    termination,
+    n_samples_out,
+    seed,
+    nss_batch,
+    nss_scan_steps,
+) -> None:
+    """Batched NSS with slot refill; writes each galaxy's row as it finishes."""
+    from arachne.inference.batched_nss import run_batched_nss
+
+    data = (
+        np.asarray(obs_flux, dtype=np.float32),
+        np.asarray(flux_err, dtype=np.float32),
+    )
+    print(
+        f"\nBatched NSS: {min(nss_batch, N)} galaxies in flight, slot refill, "
+        f"{nss_scan_steps} steps per device call.",
+        flush=True,
+    )
+    t_global = time.perf_counter()
+    width = len(str(N))
+    results = run_batched_nss(
+        lambda x, d: log_like_fn(x, d[0], d[1]),
+        log_prior_fn,
+        data,
+        sample_prior,
+        jax.random.PRNGKey(seed),
+        num_live=num_live,
+        num_inner_steps=num_inner_steps,
+        num_delete=num_delete,
+        termination=termination,
+        batch_size=nss_batch,
+        n_samples_out=n_samples_out,
+        scan_steps=nss_scan_steps,
+        log=lambda msg: print("  " + msg, flush=True),
+    )
+    for done, r in enumerate(results, start=1):
+        if done == 1:
+            t_global = time.perf_counter() - r.wall_time  # exclude warm-up / compile
+        samp = np.asarray(r.samples, dtype=np.float32)
+        rhat = _write_nss_row(
+            h5, r.index, samp, r.logz, r.logz_err, r.ess, r.n_steps, r.n_dead, r.wall_time
+        )
+        elapsed = time.perf_counter() - t_global
+        print(
+            f"  [{done:>{width}}/{N}] row {r.index}  logZ={r.logz:.2f}±{r.logz_err:.2f}  "
+            f"ESS={r.ess:.0f}  steps={r.n_steps}  rhat_max={np.nanmax(rhat):.3f}  "
+            f"{elapsed / done:.2f}s/gal  ETA={elapsed / done * (N - done):.0f}s",
+            flush=True,
+        )
+    h5.attrs["nss_wall_total"] = time.perf_counter() - t_global
+
+
+def _print_nss_summary(h5, output_path: Path) -> None:
+    N = h5["nss_logZ"].shape[0]
+    total = float(h5.attrs.get("nss_wall_total", np.nan))
     t_arr = np.array(h5["nss_time"][:])
     logz_arr = np.array(h5["nss_logZ"][:])
     ess_arr = np.array(h5["nss_ess"][:])
@@ -1635,13 +1750,12 @@ def run_catalogue_nss(
     worst = np.nanmax(rh, axis=1)
 
     print(f"\n{'=' * 60}")
-    print(f"Done: {N} galaxies in {total:.1f}s")
-    print(f"  time/gal: median={np.nanmedian(t_arr):.1f}s  total={np.nansum(t_arr):.1f}s")
+    print(f"Done: {N} galaxies in {total:.1f}s ({total / max(N, 1):.2f}s per galaxy)")
+    print(f"  nss_time: median={np.nanmedian(t_arr):.1f}s  sum={np.nansum(t_arr):.1f}s")
     print(f"  logZ:     mean={np.nanmean(logz_arr):.2f}  std={np.nanstd(logz_arr):.2f}")
     print(f"  ESS:      median={np.nanmedian(ess_arr):.0f}")
     print(f"  R-hat<1.05: {np.mean(worst < 1.05):.1%}  (>1.1: {np.mean(worst > 1.1):.1%})")
     print(f"  Output: {output_path}")
-    h5.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1834,6 +1948,19 @@ def main() -> None:
         "--termination", type=float, default=-3.0, help="Stop when logZ_live - logZ < termination."
     )
     nss_grp.add_argument(
+        "--nss-batch",
+        type=int,
+        default=128,
+        help="Galaxies run side by side on the GPU (slot refill). The A100 saturates "
+        "around 64; 0 = the old sequential one-galaxy loop.",
+    )
+    nss_grp.add_argument(
+        "--nss-scan-steps",
+        type=int,
+        default=8,
+        help="NSS steps per device call between termination checks (batched mode).",
+    )
+    nss_grp.add_argument(
         "--n-samples-out",
         type=int,
         default=500,
@@ -1927,6 +2054,8 @@ def main() -> None:
             n_samples_out=args.n_samples_out,
             min_frac_err=min_frac_err,
             seed=args.seed,
+            nss_batch=args.nss_batch,
+            nss_scan_steps=args.nss_scan_steps,
         )
         return
 

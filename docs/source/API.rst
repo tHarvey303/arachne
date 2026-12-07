@@ -266,6 +266,15 @@ One vmapped XLA program over many equal-shape cutouts.
 
 .. autofunction:: arachne.fit_batch_nss
 
+.. autofunction:: arachne.inference.batched_nss.run_batched_nss
+
+.. autoclass:: arachne.inference.batched_nss.NSSItemResult
+   :members:
+
+.. autofunction:: arachne.inference.batched_nss.finalise_nss_run
+
+.. autofunction:: arachne.inference.batched_nss.nss_log_weights
+
 .. autoclass:: arachne.BatchedMAPResult
    :members:
    :undoc-members:

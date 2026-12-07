@@ -20,8 +20,8 @@ EMU=outputs/emulators/parrot_emulator_v2.eqx
 # GPU-batched Pathfinder + multi-chain NUTS (default; thousands of galaxies/min)
 python scripts/fit_catalogue.py catalogue.fits bands_config.json --emulator $EMU \
     --sampler nuts --n-chains 2 --n-samples 500
-# Nested slice sampling: gradient-free, multimodal, reports logZ; sequential per galaxy
-# (~10-30x slower than the batched NUTS path), so use it for QA and hard cases.
+# Nested slice sampling: gradient-free, multimodal, reports logZ; GPU-batched with
+# --nss-batch galaxies in flight (default 128; 0 = old sequential loop)
 python scripts/fit_catalogue.py catalogue.fits bands_config.json --emulator $EMU \
     --sampler nss --num-live 500 --num-inner-steps 24 --num-delete 50
 ```
@@ -44,6 +44,17 @@ chain over the stored draws. Chains still start around one Pathfinder solution, 
 agreement with NSS for galaxies with multiple plausible redshift modes.
 
 ### Nested slice sampling
+
+`--sampler nss` runs `--nss-batch` galaxies side by side on the GPU
+(`arachne.inference.batched_nss.run_batched_nss`): the `blackjax.nss` step is vmapped over
+galaxies, `--nss-scan-steps` steps (default 8) run per device call, each galaxy stops on its own
+`--termination` criterion, and a finished galaxy's slot is refilled with the next row. On an
+A100 with the Parrot v2 emulator and 500 live points the device saturates around 64 galaxies in
+flight (~3.4 ms per galaxy per step); 1,000 COSMOS2020 galaxies took 1,388 s batched against
+12,722 s one at a time, with posteriors that agree to seed noise. In batched mode `nss_time` is
+the time a galaxy spent in its slot (a latency); throughput is the `nss_wall_total` attribute
+divided by the number of galaxies. Note that `nss_logZ_err` covers prior-volume shrinkage noise
+only: repeat runs scatter about 3x more than it suggests.
 
 NSS draws the initial live points from the configured priors restricted to the fitted bounds.
 This covers `uniform`, `loguniform`, `normal`, `studentt`, `halfnormal`, `exponential`, and

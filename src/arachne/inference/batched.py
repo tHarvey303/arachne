@@ -16,9 +16,9 @@ different data.  This module turns the sample into one batched program:
   compiled program;
 - :func:`batched_nuts` — vmapped window adaptation + ``lax.scan`` sampling over
   ``(galaxy, chain)``, with per-galaxy convergence diagnostics;
-- :func:`fit_batch_nss` — a thin **sequential** helper, because nested slice
-  sampling terminates on a per-problem Python ``while`` loop and cannot be
-  batched.
+- :func:`fit_batch_nss` — a thin **sequential** helper.  Nested slice sampling
+  can be batched (see :mod:`arachne.inference.batched_nss`, used for catalogue
+  fits), but these resolved fits have not been moved onto it.
 
 How the batching works
 ----------------------
@@ -1372,10 +1372,9 @@ def fit_batch_nss(
 ) -> list[NSSResult]:
     """Run nested slice sampling on each galaxy in turn.
 
-    NSS cannot join the batched program: its termination criterion drives a
-    Python ``while`` loop whose length differs per galaxy, so the galaxies would
-    have to run to the *longest* galaxy's step count with masked updates.  This
-    helper therefore loops, building a single-galaxy
+    This helper does not join the batched program (its galaxies would need the
+    masked, per-galaxy termination of :mod:`arachne.inference.batched_nss`,
+    which the catalogue driver uses).  It loops, building a single-galaxy
     :meth:`BatchedForwardModel.forward_model` view for each galaxy and handing it
     to :class:`~arachne.inference.nss_sampler.NSSSampler`.
 

@@ -227,5 +227,6 @@ same XLA program with different data:
    print(result.summary())
 
 Per-galaxy redshifts go through ``fixed_params_per_galaxy`` (which must name a parameter
-already in ``fixed_params``), not through a tight prior.  Nested sampling cannot be batched,
-so :func:`~arachne.fit_batch_nss` loops over galaxies and each one pays its own XLA compile.
+already in ``fixed_params``), not through a tight prior.  :func:`~arachne.fit_batch_nss`
+still loops over galaxies, so each one pays its own XLA compile (the catalogue driver batches
+NSS with :func:`arachne.inference.batched_nss.run_batched_nss`; resolved fits do not use it yet).
