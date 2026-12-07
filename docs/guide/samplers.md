@@ -10,7 +10,7 @@ Which sampler for which problem, and the rules that were learned the hard way. P
 | `arachne.inference.mgvi.run_mgvi` | geoVI / MGVI through NIFTy.re for `CorrelatedFieldMap` fits: matrix-free, so it scales past the dense Laplace Hessian (d ≳ 3 × 10⁴); needs `model_error_frac=0` and no fitted noise scale; local (does not replace multi-start). Toy: mean within 0.3 nats of the Newton mode, sample sd / Laplace sd median ratio 1.03; not yet validated at production size |
 | `batched_nuts` | Many equal-shape cutouts at once: vmapped warmup + sampling over (galaxy, chain), with per-galaxy diagnostics |
 | `MCLMCSampler` | Designed for `FreeFormPixelMap` (high-d, ~45k–67k params; O(1) gradient evals per effective sample vs NUTS's O(d^{1/4})). **Did not converge on a 5k-parameter `CorrelatedFieldMap` posterior** with either per-chain or shared tuning (`tune()`, blackjax 1.7: R-hat > 2, tuned step sizes unstable from start to start); use whitened NUTS there |
-| `fit_catalogue.py --sampler nss` (`blackjax.nss`) | Catalogue fits: multimodal posteriors, per-galaxy log-evidence (`logZ`); GPU-batched with slot refill (`--nss-batch`, default 128; `arachne.inference.batched_nss`): ~1.4 s per galaxy on an A100 vs 12.7 s sequentially |
+| `fit_catalogue.py --sampler nss` (`blackjax.nss`) | Catalogue fits: multimodal posteriors, per-galaxy log-evidence (`logZ`); GPU-batched with slot refill (`--nss-batch`, default 128; `arachne.inference.batched_nss`): ~0.84 s per galaxy on an A100 vs 12.7 s sequentially |
 
 `ForwardModel` exposes `log_likelihood`, `log_prior` and `log_posterior` separately; NSS uses
 the first two, the gradient samplers the third. `run_pathfinder` provides a fast L-BFGS

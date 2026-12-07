@@ -50,8 +50,9 @@ agreement with NSS for galaxies with multiple plausible redshift modes.
 galaxies, `--nss-scan-steps` steps (default 8) run per device call, each galaxy stops on its own
 `--termination` criterion, and a finished galaxy's slot is refilled with the next row. On an
 A100 with the Parrot v2 emulator and 500 live points the device saturates around 64 galaxies in
-flight (~3.4 ms per galaxy per step); 1,000 COSMOS2020 galaxies took 1,388 s batched against
-12,722 s one at a time, with posteriors that agree to seed noise. In batched mode `nss_time` is
+flight (~3.4 ms per galaxy per step); with `--nss-batch 128`, 1,000 COSMOS2020 galaxies took
+837 s (0.84 s per galaxy) against 12,722 s one at a time, with posteriors that agree to seed
+noise. In batched mode `nss_time` is
 the time a galaxy spent in its slot (a latency); throughput is the `nss_wall_total` attribute
 divided by the number of galaxies. Note that `nss_logZ_err` covers prior-volume shrinkage noise
 only: repeat runs scatter about 3x more than it suggests.

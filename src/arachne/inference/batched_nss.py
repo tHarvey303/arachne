@@ -17,15 +17,14 @@ mostly idle.  This module runs ``B`` problems side by side:
 - **slot refill**: the host finalises a finished problem and starts the next
   one in that slot, so the batch does not wait for its slowest member.
 
-Each problem is finalised from its own valid dead points plus its final live
-points, with the same weights as ``blackjax.ns.utils.log_weights`` /
-``sample``.  Those blackjax functions use boolean indexing and cannot be
-jitted, so :func:`nss_log_weights` re-implements them with static shapes; it
-retraces once per distinct dead-point count.
+Each problem is finalised on the host (NumPy, float64) from its own valid dead
+points plus its final live points, with the same weights as
+``blackjax.ns.utils.log_weights`` / ``sample``.  :func:`nss_log_weights` is a
+jit-safe JAX version of the same weights (blackjax's uses boolean indexing).
 
 Benchmark (2026-12-07, A100, Parrot v2 emulator, 12 parameters, 500 live
-points, lockstep without refill): 1,000 COSMOS2020 galaxies in 1,388 s against
-12,722 s one at a time, with posteriors that agree to seed noise.
+points, ``batch_size=128``): 1,000 COSMOS2020 galaxies in 837 s against
+12,722 s one at a time (15x), with posteriors that agree to seed noise.
 """
 
 from __future__ import annotations
@@ -132,46 +131,69 @@ def nss_log_weights(
     return (log_dx + log_l[:, None])[unsort]
 
 
-@jax.jit
-def _finalise(rng_key, position, loglikelihood, loglikelihood_birth, n_out_template):
-    n_out = n_out_template.shape[0]
-    w_key, s_key = jax.random.split(rng_key)
-    logw = nss_log_weights(w_key, loglikelihood, loglikelihood_birth)
-    finite_min = jnp.nan_to_num(logw).min()
-    logz_draws = jax.scipy.special.logsumexp(jnp.nan_to_num(logw, nan=finite_min), axis=0)
-    lw_mean = jnp.nan_to_num(logw).mean(axis=-1)
-    lw_mean = lw_mean - lw_mean.max()
-    ess = jnp.exp(
-        2.0 * jax.scipy.special.logsumexp(lw_mean) - jax.scipy.special.logsumexp(2.0 * lw_mean)
-    )
-    idx = jax.random.choice(
-        s_key, loglikelihood.shape[0], p=jnp.exp(lw_mean), shape=(n_out,), replace=True
-    )
-    samples = jax.tree.map(lambda leaf: leaf[idx], position)
-    return logz_draws.mean(), logz_draws.std(), ess, samples
+def _log_weights_numpy(loglikelihood: np.ndarray, loglikelihood_birth: np.ndarray, u: np.ndarray):
+    """NumPy twin of :func:`nss_log_weights` for given uniforms ``u`` (n, n_draws).
+
+    Used for finalisation on the host: the dead-point count differs from run to
+    run, so a jitted version would recompile for nearly every problem.
+    """
+    n = loglikelihood.shape[0]
+    sort = np.argsort(loglikelihood, kind="stable")
+    log_l = loglikelihood[sort].astype(np.float64)
+    births = loglikelihood_birth[sort].astype(np.float64)
+    both = np.concatenate([births, log_l])
+    sign = np.concatenate([np.ones(n), -np.ones(n)])
+    order = np.lexsort((sign, both, ~np.isnan(both)))
+    sorted_sign = sign[order]
+    count = np.maximum(np.cumsum(sorted_sign), 0)
+    num_live = count[sorted_sign == -1] + 1
+    log_x = np.cumsum(np.log1p(-u) / num_live[:, None], axis=0)
+    n_draws = u.shape[1]
+    log_x_prev = np.concatenate([np.zeros((1, n_draws)), log_x[:-1]], axis=0)
+    log_x_next = np.concatenate([log_x[1:], np.full((1, n_draws), -np.inf)], axis=0)
+    diff = log_x_next - log_x_prev
+    with np.errstate(divide="ignore", invalid="ignore"):
+        log1mexp = np.where(diff > -0.6931472, np.log(-np.expm1(diff)), np.log1p(-np.exp(diff)))
+    log_dx = log1mexp + log_x_prev - np.log(2.0)
+    out = np.empty_like(log_dx)
+    out[sort] = log_dx + log_l[:, None]
+    return out
+
+
+def _logsumexp(x: np.ndarray, axis=None) -> np.ndarray:
+    m = np.max(x, axis=axis, keepdims=True)
+    m = np.where(np.isfinite(m), m, 0.0)
+    return np.squeeze(m, axis=axis) + np.log(np.sum(np.exp(x - m), axis=axis))
 
 
 def finalise_nss_run(
-    rng_key: jax.Array,
+    rng: np.random.Generator,
     position: Any,
-    loglikelihood: jax.Array,
-    loglikelihood_birth: jax.Array,
+    loglikelihood: np.ndarray,
+    loglikelihood_birth: np.ndarray,
     n_samples_out: int,
+    n_draws: int = 100,
 ) -> tuple[float, float, float, Any]:
     """LogZ, its shrinkage std, ESS and resampled posterior draws of one NS run.
 
     The inputs are all dead points of the run followed by its final live points
-    (the ``particles`` of ``blackjax.ns.utils.finalise``).  Matches the
-    quantities ``scripts/fit_catalogue.py`` reports for a sequential run.
+    (the ``particles`` of ``blackjax.ns.utils.finalise``), as NumPy arrays.  The
+    quantities match those ``scripts/fit_catalogue.py`` reports for a
+    sequential run (``blackjax.ns.utils.log_weights`` / ``sample``), computed
+    on the host in float64.
     """
-    logz, logz_err, ess, samples = _finalise(
-        rng_key,
-        position,
-        jnp.asarray(loglikelihood),
-        jnp.asarray(loglikelihood_birth),
-        jnp.zeros((n_samples_out,), jnp.int8),
-    )
-    return float(logz), float(logz_err), float(ess), jax.tree.map(np.asarray, samples)
+    loglikelihood = np.asarray(loglikelihood)
+    u = rng.random((loglikelihood.shape[0], n_draws))
+    logw = _log_weights_numpy(loglikelihood, np.asarray(loglikelihood_birth), u)
+    finite = np.nan_to_num(logw, nan=0.0, posinf=0.0, neginf=0.0)
+    logz_draws = _logsumexp(np.where(np.isnan(logw), finite.min(), logw), axis=0)
+    lw_mean = np.nan_to_num(logw, nan=0.0, posinf=0.0, neginf=-np.inf).mean(axis=-1)
+    lw_mean = lw_mean - lw_mean.max()
+    ess = float(np.exp(2.0 * _logsumexp(lw_mean) - _logsumexp(2.0 * lw_mean)))
+    p = np.exp(lw_mean)
+    idx = rng.choice(loglikelihood.shape[0], size=n_samples_out, replace=True, p=p / p.sum())
+    samples = jax.tree.map(lambda leaf: np.asarray(leaf)[idx], position)
+    return float(logz_draws.mean()), float(logz_draws.std()), ess, samples
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +228,8 @@ def run_batched_nss(
     scan_steps: int = 8,
     warmup: bool = True,
     log: Callable[[str], None] | None = None,
+    timings: dict[str, float] | None = None,
+    trace: list | None = None,
 ) -> Iterator[NSSItemResult]:
     """Run ``blackjax.nss`` on every problem in ``data``, ``batch_size`` at a time.
 
@@ -230,6 +254,12 @@ def run_batched_nss(
         warmup: Compile (or load from the XLA cache) before starting the
             clock, so ``wall_time`` excludes compilation.
         log: Optional callable for progress messages.
+        timings: Optional dict, updated in place with cumulative seconds spent
+            in ``device`` (NSS steps incl. transfer), ``bookkeeping`` (dead-point
+            slicing), ``finalise`` and ``refill``; time spent by the caller
+            between yields is not included.
+        trace: Optional list; one ``(device seconds, occupied slots, active
+            slot-steps)`` tuple is appended per device call.
 
     Yields:
         :class:`NSSItemResult` per problem, in completion order.
@@ -276,8 +306,13 @@ def run_batched_nss(
     def step_keys(key):
         return jax.random.split(key, scan_steps * n_slots).reshape(scan_steps, n_slots, -1)
 
-    slot_item = np.arange(n_slots)
-    slot_data = jax.tree.map(lambda x: x[jnp.asarray(slot_item)], data)
+    slot_item = np.arange(n_slots)  # problem in each slot, -1 once the slot is empty
+    # Data index per slot.  An emptied slot keeps its last problem's data: its
+    # frozen state is still stepped (and discarded), and stepping it under another
+    # problem's likelihood would send the slice sampler's shrinkage loops to their
+    # cap and stall the whole vmapped batch.
+    slot_src = slot_item.copy()
+    slot_data = jax.tree.map(lambda x: x[jnp.asarray(slot_src)], data)
 
     if warmup:
         t0 = time.perf_counter()
@@ -288,19 +323,29 @@ def run_batched_nss(
         if log:
             log(f"NSS batch of {n_slots}: compiled / loaded in {time.perf_counter() - t0:.1f}s")
 
-    rng_key, k_live = jax.random.split(rng_key)
+    rng_key, k_live, k_host = jax.random.split(rng_key, 3)
+    host_rng = np.random.default_rng(np.asarray(jax.random.key_data(k_host)).ravel().tolist())
     state = init(draw_live(k_live, n_slots), slot_data)
     next_item = n_slots
     start = np.full(n_slots, time.perf_counter())
     n_steps = np.zeros(n_slots, dtype=int)
     dead: list[list[Any]] = [[] for _ in range(n_slots)]
 
+    clock = timings if timings is not None else {}
+    for name in ("device", "bookkeeping", "finalise", "refill"):
+        clock.setdefault(name, 0.0)
+
     while (slot_item >= 0).any():
+        t0 = time.perf_counter()
         rng_key, k_step = jax.random.split(rng_key)
         state, (particles, active) = advance(step_keys(k_step), state, slot_data)
         particles = jax.tree.map(np.asarray, particles)  # leaves (K, B, num_delete, ...)
         active = np.asarray(active)
         gap = np.asarray(_gap(state))
+        t1 = time.perf_counter()
+        clock["device"] += t1 - t0
+        if trace is not None:
+            trace.append((t1 - t0, int((slot_item >= 0).sum()), int(active.sum())))
         for s in np.flatnonzero(slot_item >= 0):
             steps = np.flatnonzero(active[:, s])
             if steps.size:
@@ -310,6 +355,7 @@ def run_batched_nss(
                 n_steps[s] += steps.size
 
         finished = np.flatnonzero((slot_item >= 0) & ~(gap > termination))
+        clock["bookkeeping"] += time.perf_counter() - t1
         if finished.size == 0:
             continue
         live = jax.tree.map(lambda x: np.asarray(x[jnp.asarray(finished)]), state.particles)
@@ -321,10 +367,11 @@ def run_batched_nss(
                 *dead[s],
                 jax.tree.map(lambda x: x[j], live),
             )
-            rng_key, k_fin = jax.random.split(rng_key)
+            t2 = time.perf_counter()
             logz, logz_err, ess, samples = finalise_nss_run(
-                k_fin, run.position, run.loglikelihood, run.loglikelihood_birth, n_samples_out
+                host_rng, run.position, run.loglikelihood, run.loglikelihood_birth, n_samples_out
             )
+            clock["finalise"] += time.perf_counter() - t2
             yield NSSItemResult(
                 index=int(slot_item[s]),
                 samples=samples,
@@ -337,16 +384,18 @@ def run_batched_nss(
             )
             dead[s], n_steps[s] = [], 0
             if next_item < n_items:
-                slot_item[s] = next_item
+                slot_item[s] = slot_src[s] = next_item
                 next_item += 1
                 refill.append(s)
             else:
                 slot_item[s] = -1
 
         if refill:
+            t3 = time.perf_counter()
             mask = np.zeros(n_slots, bool)
             mask[refill] = True
             rng_key, k_live = jax.random.split(rng_key)
-            slot_data = jax.tree.map(lambda x: x[jnp.asarray(np.maximum(slot_item, 0))], data)
+            slot_data = jax.tree.map(lambda x: x[jnp.asarray(slot_src)], data)
             state = reinit(state, draw_live(k_live, n_slots), slot_data, jnp.asarray(mask))
             start[refill] = time.perf_counter()
+            clock["refill"] += start[refill[0]] - t3

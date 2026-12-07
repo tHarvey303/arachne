@@ -14,6 +14,7 @@ from blackjax.ns.utils import finalise as bj_finalise  # noqa: E402
 from blackjax.ns.utils import log_weights as bj_log_weights  # noqa: E402
 
 from arachne.inference.batched_nss import (  # noqa: E402
+    _log_weights_numpy,
     nss_log_weights,
     run_batched_nss,
 )
@@ -69,6 +70,11 @@ def test_log_weights_match_blackjax():
     p = run.particles
     got = jax.jit(nss_log_weights)(k, p.loglikelihood, p.loglikelihood_birth)
     np.testing.assert_allclose(np.asarray(got), np.asarray(expected), rtol=1e-5, atol=1e-5)
+    # the host (NumPy) finaliser uses the same weights for the same uniforms
+    _, sub = jax.random.split(k)
+    u = np.asarray(jax.random.uniform(sub, (p.loglikelihood.shape[0], 100)), np.float64)
+    host = _log_weights_numpy(np.asarray(p.loglikelihood), np.asarray(p.loglikelihood_birth), u)
+    np.testing.assert_allclose(host, np.asarray(expected), rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.parametrize("batch_size", [2, 8])

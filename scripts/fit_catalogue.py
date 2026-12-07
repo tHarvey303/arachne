@@ -14,7 +14,7 @@ Two samplers are available:
       GPU-batched: --nss-batch galaxies (default 128) run side by side, each
       stopping on its own criterion, and a finished galaxy's slot is refilled
       with the next one (arachne.inference.batched_nss).  On an A100 this is
-      ~1.4 s per galaxy against 12.7 s one at a time.  --nss-batch 0 keeps the
+      ~0.84 s per galaxy against 12.7 s one at a time.  --nss-batch 0 keeps the
       old sequential loop.  Outputs physical-space samples directly.
 
 Key features (both samplers)
@@ -1708,6 +1708,8 @@ def _run_catalogue_nss_batched(
     )
     t_global = time.perf_counter()
     width = len(str(N))
+    timings: dict[str, float] = {}
+    t_write = 0.0
     results = run_batched_nss(
         lambda x, d: log_like_fn(x, d[0], d[1]),
         log_prior_fn,
@@ -1722,14 +1724,17 @@ def _run_catalogue_nss_batched(
         n_samples_out=n_samples_out,
         scan_steps=nss_scan_steps,
         log=lambda msg: print("  " + msg, flush=True),
+        timings=timings,
     )
     for done, r in enumerate(results, start=1):
         if done == 1:
             t_global = time.perf_counter() - r.wall_time  # exclude warm-up / compile
+        tw = time.perf_counter()
         samp = np.asarray(r.samples, dtype=np.float32)
         rhat = _write_nss_row(
             h5, r.index, samp, r.logz, r.logz_err, r.ess, r.n_steps, r.n_dead, r.wall_time
         )
+        t_write += time.perf_counter() - tw
         elapsed = time.perf_counter() - t_global
         print(
             f"  [{done:>{width}}/{N}] row {r.index}  logZ={r.logz:.2f}±{r.logz_err:.2f}  "
@@ -1738,6 +1743,8 @@ def _run_catalogue_nss_batched(
             flush=True,
         )
     h5.attrs["nss_wall_total"] = time.perf_counter() - t_global
+    timings["write"] = t_write
+    print("  time split (s): " + "  ".join(f"{k}={v:.0f}" for k, v in timings.items()), flush=True)
 
 
 def _print_nss_summary(h5, output_path: Path) -> None:
